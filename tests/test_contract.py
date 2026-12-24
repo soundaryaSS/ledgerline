@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from app import config
+from app import config, db, wallet
 from app.main import create_app
 from tests.helpers import (
     RecordingNotifier,
@@ -84,3 +86,59 @@ def test_outbox_configuration_constants_are_exact() -> None:
     assert config.BACKOFF_BASE_SECONDS == 10
     assert config.BACKOFF_CAP_SECONDS == 120
     assert config.SIGNATURE_TOLERANCE_SECONDS == 300
+
+
+def test_wallet_helpers_participate_in_caller_transaction(tmp_path: Path) -> None:
+    path = str(tmp_path / "tx.db")
+    db.init_db(path)
+    conn = db.connect(path)
+    try:
+        with db.transaction(conn):
+            wallet.credit(conn, "cus_tx", 1000)
+        assert wallet.balance_cents(conn, "cus_tx") == 1000
+
+        with pytest.raises(RuntimeError), db.transaction(conn):
+            wallet.credit(conn, "cus_tx", 500)
+            raise RuntimeError("abort credit")
+        assert wallet.balance_cents(conn, "cus_tx") == 1000
+
+        with pytest.raises(RuntimeError), db.transaction(conn):
+            wallet.debit(conn, "cus_tx", 200)
+            raise RuntimeError("abort debit")
+        assert wallet.balance_cents(conn, "cus_tx") == 1000
+    finally:
+        conn.close()
+
+
+def test_event_ids_are_unique_in_processed_and_pending_tables(tmp_path: Path) -> None:
+    path = str(tmp_path / "schema.db")
+    db.init_db(path)
+    conn = db.connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO processed_events (event_id, event_type, processed_at)"
+            " VALUES (?, ?, ?)",
+            ("evt_processed", "payment.succeeded", 1.0),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO processed_events (event_id, event_type, processed_at)"
+                " VALUES (?, ?, ?)",
+                ("evt_processed", "payment.succeeded", 2.0),
+            )
+
+        conn.execute(
+            "INSERT INTO pending_events"
+            " (event_id, event_type, topup_id, payload, received_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            ("evt_pending", "refund.succeeded", "tp_1", "{}", 1.0),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO pending_events"
+                " (event_id, event_type, topup_id, payload, received_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                ("evt_pending", "refund.succeeded", "tp_1", "{}", 2.0),
+            )
+    finally:
+        conn.close()

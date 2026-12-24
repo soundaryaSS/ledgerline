@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -17,6 +18,28 @@ from tests.helpers import (
     post_event,
     sign_body,
 )
+
+
+def test_signature_verification_uses_compare_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _ = make_client(tmp_path)
+    topup = make_topup(client, amount_cents=1000)
+    calls: list[tuple[str, str]] = []
+
+    def fake_compare_digest(left: str, right: str) -> bool:
+        calls.append((left, right))
+        return False
+
+    monkeypatch.setattr("app.webhooks.hmac.compare_digest", fake_compare_digest)
+    resp = post_event(
+        client, event("evt_constant_time", "payment.succeeded", topup["id"])
+    )
+    assert resp.status_code == 401
+    assert len(calls) == 1
+    assert len(calls[0][0]) == 64
+    assert len(calls[0][1]) == 64
+    assert balance(client) == 0
 
 
 def test_signature_rejects_missing_bad_tampered_and_stale(tmp_path: Path) -> None:
