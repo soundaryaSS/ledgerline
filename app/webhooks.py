@@ -13,7 +13,7 @@ import sqlite3
 import time
 from typing import Any
 
-from app import topups, wallet
+from app import config, topups, wallet
 from app.notifier import Notifier
 
 log = logging.getLogger("ledgerline.webhooks")
@@ -32,7 +32,13 @@ def _parse_header(header: str) -> dict[str, str]:
     return parts
 
 
-def verify_signature(raw_body: bytes, header: str | None, secret: str) -> None:
+def verify_signature(
+    raw_body: bytes,
+    header: str | None,
+    secret: str,
+    *,
+    now: float | None = None,
+) -> None:
     if not header:
         raise SignatureError("missing signature header")
     parts = _parse_header(header)
@@ -40,9 +46,16 @@ def verify_signature(raw_body: bytes, header: str | None, secret: str) -> None:
     signature = parts.get("v1")
     if not timestamp or not signature:
         raise SignatureError("malformed signature header")
+    try:
+        timestamp_value = int(timestamp)
+    except ValueError:
+        raise SignatureError("malformed signature timestamp") from None
+    current = time.time() if now is None else now
+    if abs(current - timestamp_value) > config.SIGNATURE_TOLERANCE_SECONDS:
+        raise SignatureError("signature timestamp outside tolerance")
     signed = f"{timestamp}.".encode() + raw_body
     expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
-    if expected != signature:
+    if not hmac.compare_digest(expected, signature):
         raise SignatureError("signature mismatch")
 
 
