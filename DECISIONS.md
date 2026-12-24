@@ -77,12 +77,12 @@
 | 3 | Wallet stored as `REAL` dollars with `amount_cents / 100` float math | `app/db.py`, `app/wallet.py` | yes | `test_wallet_balance_is_exact_integer_cents` |
 | 4 | A new event id for an already-paid top-up could credit again | `app/topups.py`, `app/webhooks.py` | yes | `test_new_event_id_for_same_payment_does_not_credit_twice` |
 | 5 | Signature timestamp tolerance was configured but never enforced | `app/webhooks.py` | yes | `test_signature_rejects_missing_bad_tampered_and_stale` |
-| 6 | Signature comparison used `!=` instead of constant-time compare | `app/webhooks.py` | yes | same test (behavioral; not a timing test) |
+| 6 | Signature comparison used `!=` instead of constant-time compare | `app/webhooks.py` | yes | `test_signature_verification_uses_compare_digest` (verifies `hmac.compare_digest` is called; not a timing test) |
 | 7 | Out-of-order refund arriving before payment was rejected/lost | `app/webhooks.py`, `app/db.py`, `app/topups.py` | yes | `test_refund_arriving_before_payment_is_deferred_then_applied` |
 | 8 | Refunds not validated for positive amount, over-refund or negative balance | `app/topups.py`, `app/webhooks.py` | yes | `test_over_refund_and_invalid_refund_amount_rejected` |
 | 9 | Malformed event fields raised `KeyError`/`ValueError` → 500 | `app/webhooks.py`, `app/main.py` | yes | `test_unknown_topup_and_malformed_events_return_4xx` |
 | 10 | Notifications lost if process dies after credit but before send; webhook blocked on notifier latency | `app/outbox.py`, `app/main.py` | yes | `tests/test_outbox.py` |
-| 11 | No automated regression suite for invariants / concurrent behavior; old unit test mocked internals | `tests/` | yes | 31 tests across contract/webhooks/outbox |
+| 11 | No automated regression suite for invariants / concurrent behavior; old unit test mocked internals | `tests/` | yes | 34 tests across contract/webhooks/outbox/smoke |
 | 12 | CI was a placeholder `echo`; `make lint` hid failures with `\|\| true` | `.github/workflows/ci.yml`, `Makefile` | yes | CI runs `make test` + `make lint`; lint now exits non-zero |
 | 13 | Legacy database migration from old `balance REAL` / keyless `processed_events` schema | `app/db.py` | no | Fresh test DBs only; see §7 |
 | 14 | `pending_events` for a refund can remain recorded if the payment later fails | `app/webhooks.py` | partly | Not meaningful financially (no balance effect); documented as edge case |
@@ -139,9 +139,8 @@
 - **A change that would break something but my tests would not catch (honest):**
   - Replacing the HTTP notifier implementation/transport timeout/DNS behavior
     in `app/notifier.py` (tests use fake notifiers).
-  - Changing human-readable error message text on 400/401/409 responses or the
-    webhook's `{"status": "deferred"}` body (tests mostly assert status codes,
-    not message strings).
+  - Changing human-readable error message text on 400/401/409 responses (tests
+    assert status codes, not error message strings).
   - A crash after the external notifier accepts but before marking delivered
     (at-least-once edge; no crash-injection test).
   - Migration of an existing production SQLite file with the old schema.
@@ -152,7 +151,7 @@
 ## 6. How I used AI agents
 
 - **Tool(s) and model(s):** OpenCode coding agent (DeepSeek V4.1 Flash model)
-  in this session; no other AI tools.
+  for implementation, and Antigravity for repo review and requirement checks.
 - **Rules / invariants I gave the agent (link to `CLAUDE.md` / `AGENTS.md`):**
   Agreed on the invariant-first approach before coding and recorded the
   contract/outbox rules in [`AGENTS.md`](AGENTS.md) (webhook atomicity,
@@ -174,8 +173,7 @@
   (invariant-first + claim-based outbox + focused guardrails) was my decision
   after reviewing the agent's options. All implementation/test/doc changes in
   this session were drafted by the agent; I reviewed the plan and commits
-  before pushing. Before submitting I will walk through the diff and rewrite
-  any prose in my own words where needed.
+  before pushing, and checked the final diff and tests before opening the PR.
 
 ## 7. If I had another day
 
