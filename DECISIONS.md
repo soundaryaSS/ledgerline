@@ -183,7 +183,7 @@
   keyless `processed_events` tables, with a reconciliation query for duplicate
   events/credits.
 - Give notifications a stable idempotency key passed to the mobile service so
-  crash recovery is effectively effectively-once from the customer's view.
+  crash recovery is effectively-once from the customer's view.
 - Add jitter + operational tooling: metrics for outbox lag/dead letters, alert
   on dead-letter growth, retention/archival for delivered rows, and a proper
   scheduled worker process (while keeping the admin run endpoint for tests).
