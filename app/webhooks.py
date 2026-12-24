@@ -8,18 +8,23 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import sqlite3
 import time
 from typing import Any
 
-from app import config, topups, wallet
+from app import config, db, outbox, topups, wallet
 from app.notifier import Notifier
 
 log = logging.getLogger("ledgerline.webhooks")
 
 
 class SignatureError(Exception):
+    pass
+
+
+class InvalidEvent(Exception):
     pass
 
 
@@ -59,53 +64,187 @@ def verify_signature(
         raise SignatureError("signature mismatch")
 
 
-def _already_processed(conn: sqlite3.Connection, event_id: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM processed_events WHERE event_id = ?", (event_id,)
-    ).fetchone()
-    return row is not None
+def _already_seen(conn: sqlite3.Connection, event_id: str) -> bool:
+    if (
+        conn.execute(
+            "SELECT 1 FROM processed_events WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        is not None
+    ):
+        return True
+    return (
+        conn.execute(
+            "SELECT 1 FROM pending_events WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        is not None
+    )
 
 
-def _mark_processed(conn: sqlite3.Connection, event_id: str, event_type: str) -> None:
+def _record_processed(
+    conn: sqlite3.Connection, event_id: str, event_type: str
+) -> None:
     conn.execute(
-        "INSERT INTO processed_events (event_id, event_type, processed_at) VALUES (?, ?, ?)",
+        "INSERT INTO processed_events (event_id, event_type, processed_at)"
+        " VALUES (?, ?, ?)",
         (event_id, event_type, time.time()),
     )
 
 
-def handle_event(conn: sqlite3.Connection, event: dict[str, Any], notifier: Notifier) -> str:
-    event_id = event["id"]
-    if _already_processed(conn, event_id):
-        return "duplicate"
-
-    event_type = event["type"]
+def _parse_event(event: Any) -> tuple[str, str, dict[str, Any]]:
+    if not isinstance(event, dict):
+        raise InvalidEvent("event must be a JSON object")
+    event_id = event.get("id")
+    if not isinstance(event_id, str) or not event_id:
+        raise InvalidEvent("missing event id")
+    event_type = event.get("type")
+    if not isinstance(event_type, str) or not event_type:
+        raise InvalidEvent("missing event type")
     data = event.get("data", {})
+    if not isinstance(data, dict):
+        raise InvalidEvent("event data must be an object")
+    return event_id, event_type, data
 
+
+def _topup_id(data: dict[str, Any]) -> str:
+    topup_id = data.get("topup_id")
+    if not isinstance(topup_id, str) or not topup_id:
+        raise InvalidEvent("missing topup_id")
+    return topup_id
+
+
+def _refund_amount(data: dict[str, Any]) -> int:
+    amount = data.get("amount_cents")
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        raise InvalidEvent("amount_cents must be a positive integer")
+    return amount
+
+
+def _enqueue(
+    conn: sqlite3.Connection, event_type: str, payload: dict[str, Any]
+) -> None:
+    outbox.enqueue(conn, event_type, payload)
+
+
+def _drain_pending_events(conn: sqlite3.Connection, topup_id: str) -> None:
+    """Apply events that were waiting for this top-up to become paid."""
+    rows = conn.execute(
+        "SELECT event_id, event_type, payload FROM pending_events"
+        " WHERE topup_id = ? ORDER BY received_at, rowid",
+        (topup_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            _, stored_type, stored_data = _parse_event(json.loads(row["payload"]))
+            outcome = _apply_event(conn, stored_type, stored_data)
+        except (InvalidEvent, ValueError, topups.InvalidTransition) as exc:
+            log.warning("pending event %s cannot be applied: %s", row["event_id"], exc)
+            continue
+        if outcome == "deferred":
+            continue
+        conn.execute(
+            "DELETE FROM pending_events WHERE event_id = ?", (row["event_id"],)
+        )
+        _record_processed(conn, row["event_id"], row["event_type"])
+
+
+def _apply_event(
+    conn: sqlite3.Connection, event_type: str, data: dict[str, Any]
+) -> str:
+    """Apply one event inside the caller's transaction."""
     if event_type == "payment.succeeded":
-        topup = topups.transition(conn, data["topup_id"], "paid")
-        wallet.credit(conn, topup["customer_id"], topup["amount_cents"])
-        notifier.send(
-            "topup.paid",
-            {"topup_id": topup["id"], "customer_id": topup["customer_id"],
-             "amount_cents": topup["amount_cents"]},
-        )
-    elif event_type == "payment.failed":
-        topup = topups.transition(conn, data["topup_id"], "failed")
-        notifier.send(
-            "topup.failed", {"topup_id": topup["id"], "customer_id": topup["customer_id"]}
-        )
-    elif event_type == "refund.succeeded":
-        amount = int(data["amount_cents"])
-        topup = topups.apply_refund(conn, data["topup_id"], amount)
-        wallet.debit(conn, topup["customer_id"], amount)
-        notifier.send(
-            "topup.refunded",
-            {"topup_id": topup["id"], "customer_id": topup["customer_id"],
-             "amount_cents": amount},
-        )
-    else:
-        log.info("ignoring unhandled event type %s", event_type)
+        topup_id = _topup_id(data)
+        topup = topups.get_topup(conn, topup_id)
+        status = topup["status"]
+        if status == "pending":
+            paid, changed = topups.transition_changed(conn, topup_id, "paid")
+            if changed:
+                wallet.credit(conn, paid["customer_id"], int(paid["amount_cents"]))
+                _enqueue(
+                    conn,
+                    "topup.paid",
+                    {
+                        "topup_id": paid["id"],
+                        "customer_id": paid["customer_id"],
+                        "amount_cents": int(paid["amount_cents"]),
+                    },
+                )
+                _drain_pending_events(conn, paid["id"])
+        elif status in {"paid", "partially_refunded", "refunded"}:
+            # Same payment reported under a new event id: already credited.
+            pass
+        else:
+            raise topups.InvalidTransition(f"{status} -> paid")
+        return "applied"
 
-    _mark_processed(conn, event_id, event_type)
-    conn.commit()
-    return "processed"
+    if event_type == "payment.failed":
+        topup_id = _topup_id(data)
+        topup = topups.get_topup(conn, topup_id)
+        status = topup["status"]
+        if status == "pending":
+            failed, changed = topups.transition_changed(conn, topup_id, "failed")
+            if changed:
+                _enqueue(
+                    conn,
+                    "topup.failed",
+                    {"topup_id": failed["id"], "customer_id": failed["customer_id"]},
+                )
+        elif status == "failed":
+            pass
+        else:
+            raise topups.InvalidTransition(f"{status} -> failed")
+        return "applied"
+
+    if event_type == "refund.succeeded":
+        topup_id = _topup_id(data)
+        amount = _refund_amount(data)
+        topup = topups.get_topup(conn, topup_id)
+        if topup["status"] == "pending":
+            # Out-of-order: keep the verified event until payment succeeds.
+            return "deferred"
+        refunded = topups.apply_refund(conn, topup_id, amount)
+        wallet.debit(conn, refunded["customer_id"], amount)
+        _enqueue(
+            conn,
+            "topup.refunded",
+            {
+                "topup_id": refunded["id"],
+                "customer_id": refunded["customer_id"],
+                "amount_cents": amount,
+            },
+        )
+        return "applied"
+
+    log.info("ignoring unhandled event type %s", event_type)
+    return "applied"
+
+
+def handle_event(
+    conn: sqlite3.Connection, event: dict[str, Any], notifier: Notifier | None = None
+) -> str:
+    """Record and apply one verified PayRail event atomically.
+
+    `notifier` is accepted for backwards compatibility and intentionally
+    unused: notification rows are inserted in the same transaction as the
+    state change and delivered later by the outbox worker.
+    """
+    event_id, event_type, data = _parse_event(event)
+    with db.transaction(conn):
+        if _already_seen(conn, event_id):
+            return "duplicate"
+        outcome = _apply_event(conn, event_type, data)
+        if outcome == "deferred":
+            conn.execute(
+                "INSERT INTO pending_events"
+                " (event_id, event_type, topup_id, payload, received_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    event_type,
+                    _topup_id(data),
+                    json.dumps(event, separators=(",", ":"), sort_keys=True),
+                    time.time(),
+                ),
+            )
+            return "deferred"
+        _record_processed(conn, event_id, event_type)
+        return "processed"
