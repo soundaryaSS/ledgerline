@@ -15,7 +15,7 @@ test:
 	$(BIN)/pytest -q
 
 lint:
-	$(BIN)/ruff check . || true
+	$(BIN)/ruff check .
 
 clean:
-	rm -rf $(VENV) ledgerline.db .pytest_cache
+	rm -rf $(VENV) ledgerline.db ledgerline.db-wal ledgerline.db-shm .pytest_cache
